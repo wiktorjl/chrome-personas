@@ -1,0 +1,905 @@
+#!/usr/bin/env bash
+#
+# chrome-persona — manage isolated Google Chrome personas on KDE Plasma Wayland.
+#
+# Each persona gets its own dedicated Linux user, its own Chrome profile, a signed
+# Web Store theme tinted in one of nine palette colors, a '[<Name>] ' window-title
+# prefix, and a tinted Chrome icon in the launcher. Privacy defaults (telemetry,
+# ads, permissions, cookies) are controlled by /etc/chrome-personas/privacy.conf.
+#
+# Usage:         chrome-persona help
+# Architecture:  see README.md and CLAUDE.md in this repository.
+# Source:        https://github.com/<user>/chrome-personas
+
+set -euo pipefail
+
+VERSION=1.0.0
+
+# Fixed install paths. Changing these requires a reinstall.
+CLI_SELF=/usr/local/bin/chrome-persona
+BWRAP=/usr/local/bin/chrome-bwrap
+GRANT=/usr/local/bin/chrome-persona-grant
+CONF_DIR=/etc/chrome-personas
+CONF=$CONF_DIR/personas.conf
+META=$CONF_DIR/config
+PRIVACY_CONF=$CONF_DIR/privacy.conf
+SUDOERS=/etc/sudoers.d/chrome-personas
+ICONS_DIR=/usr/local/share/chrome-personas/icons
+
+# Palette: named colors our CLI accepts. Each maps to a Chrome Web Store theme ID.
+# Hex is retained only as a visual hint for `chrome-persona list`.
+declare -A PALETTE=(
+  [red]=#7F4648
+  [yellow]=#7F6B2E
+  [blue]=#3E5B7F
+  [green]=#446B44
+  [orange]=#7F5030
+  [purple]=#5F4480
+  [black]=#2A2A2D
+  [pink]=#7F4861
+  [gray]=#4A4A4E
+)
+
+# Web Store theme IDs. Themes get downloaded per-persona via the External Extensions
+# mechanism — Chrome fetches the signed CRX from Google's update server, so no local
+# signing or packing is needed.
+declare -A THEME_IDS=(
+  [red]=jjlfmldcaheghnjjpgpoadjfppefjmkj       # Marsala
+  [yellow]=cdkecinaonohgbmhojlaeeoalomfhlal    # Banana
+  [blue]=mdifmgkofhcnndinbbdbaplplnmdalnc      # Classic Blue
+  [green]=lahipjfggmgneaopcckkaipmoandaboo     # Sea Foam
+  [orange]=iplhdhfokhijhogcccokkeokchhooibk    # Honeysuckle
+  [purple]=ilncmopnkmdbmioemmookjmhcelhlklf    # Shaded Purple
+  [black]=aghfnjkcakhmadgdomlmlhhaocbkloab     # Just Black
+  [pink]=aobcgffnbkbipbflopponndoiommhnch      # Rose
+  [gray]=cmhmcmgkegfffbbfobhjpdbimgmoohap      # Slate
+)
+
+ORIG_ARGS=()
+
+err()  { printf 'chrome-persona: error: %s\n' "$*" >&2; exit 1; }
+note() { printf 'chrome-persona: %s\n' "$*" >&2; }
+
+check_desktop_env() {
+  local de=${XDG_CURRENT_DESKTOP:-} st=${XDG_SESSION_TYPE:-}
+  [[ $de == *KDE* ]] || note "warning: XDG_CURRENT_DESKTOP='$de' — tested on KDE Plasma only"
+  [[ $st == wayland ]] || note "warning: XDG_SESSION_TYPE='$st' — tested on Wayland only"
+}
+
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    local self=$CLI_SELF
+    [[ -x $self ]] || self=$(realpath "$0")
+    exec sudo -E "$self" "${ORIG_ARGS[@]}"
+  fi
+}
+
+resolve_color() {
+  local c=${1,,}
+  if [[ -n ${PALETTE[$c]:-} ]]; then
+    printf '%s' "$c"
+  else
+    err "unknown color '$1'. Use one of: ${!PALETTE[*]}"
+  fi
+}
+
+warmup_profile() {
+  # Headless Chrome only creates Default/Preferences if --user-data-dir is explicit
+  # *and* --virtual-time-budget keeps the process alive long enough to write it.
+  # Without both, we get only a Crash Reports dir.
+  local user=$1
+  local udd="/home/$user/.config/google-chrome"
+  local pref="$udd/Default/Preferences"
+  [[ -f $pref ]] && return 0
+  timeout 15 runuser -u "$user" -- google-chrome-stable \
+      --headless=new --no-sandbox --disable-gpu \
+      --user-data-dir="$udd" \
+      --virtual-time-budget=3000 \
+      about:blank >/dev/null 2>&1 || true
+  local i=0
+  while (( i < 30 )) && [[ ! -f $pref ]]; do sleep 0.5; ((i++)); done
+  [[ -f $pref ]]
+}
+
+write_privacy_conf() {
+  # Default privacy prefs. Written only once — subsequent installs don't clobber edits.
+  [[ -f $PRIVACY_CONF ]] && return 0
+  cat > "$PRIVACY_CONF" <<'EOF'
+# /etc/chrome-personas/privacy.conf
+#
+# Privacy prefs applied to each persona's Chrome profile on first launch (via
+# seed_prefs in /usr/local/bin/chrome-persona). To change a value:
+#   1. Edit below
+#   2. Apply to an existing persona:   sudo chrome-persona reseed <Name>
+#      (or to all at once:             sudo chrome-persona reseed --all)
+#   3. Close Chrome first — if it's running, it may overwrite the patched prefs on exit.
+#
+# Value format: on | off  (no quotes). Lines starting with # are ignored.
+
+# ---- Telemetry / phoning home -------------------------------------------------
+TELEMETRY_METRICS=off          # Chrome usage stats + crash reports → Google
+SPELLCHECK_SERVICE=off         # typed text → Google for spellcheck
+SEARCH_SUGGEST=off             # keystrokes → default search engine for suggestions
+ALTERNATE_ERROR_PAGES=off      # Google fallback page on DNS errors
+TRANSLATE=off                  # "Translate this page" bar
+PASSWORD_LEAK_DETECTION=off    # saved passwords → Google pwned-password check
+NETWORK_PREDICTION=off         # DNS prefetch / preconnect / resource hinting
+SAFE_BROWSING=on               # malware/phishing warnings (URL hashes → Google)
+
+# ---- Ads / Privacy Sandbox ----------------------------------------------------
+PRIVACY_SANDBOX=off            # Topics, FLEDGE, Ad Measurement APIs
+                               # (consent nag is suppressed either way)
+
+# ---- Cookies / cross-site tracking -------------------------------------------
+BLOCK_THIRD_PARTY_COOKIES=on
+
+# ---- Permission defaults (sites may still prompt unless set to 'block') -------
+BLOCK_NOTIFICATIONS=on
+BLOCK_GEOLOCATION=on
+BLOCK_CAMERA=on
+BLOCK_MIC=on
+
+# ---- Background lifecycle -----------------------------------------------------
+BACKGROUND_MODE=off            # Chrome lingering after last window closes
+
+# ---- Autofill / password manager ---------------------------------------------
+AUTOFILL=off                   # form autofill, credit cards, saved-password service
+
+# ---- Always seeded (not configurable here) ------------------------------------
+# These Chrome prefs are re-written on every bootstrap/reseed regardless of values
+# above — they exist to make the persona usable at all, not to reflect privacy
+# choices:
+#   browser.has_seen_welcome_page      — skip welcome page
+#   browser.default_browser_infobar_last_declined_time  — skip default-browser nag
+#   browser.custom_chrome_frame=true   — Chrome-drawn titlebar (min/max/close)
+#   profile.welcome_shown_on_first_run — skip first-run tour
+#   profile.exit_type=Normal           — skip "Chrome didn't shut down correctly"
+#   signin.allowed=false               — suppress sign-in prompts
+#   feedback.allowed=false             — no feedback tool
+#   extensions.ui.developer_mode=true  — so title-prefix content script loads
+#                                        without the "Disable dev-mode" banner
+#   extensions.theme.system_theme=0    — override KDE Qt-theme autodetection so
+#                                        the Web Store theme renders correctly
+EOF
+  chmod 644 "$PRIVACY_CONF"
+}
+
+seed_prefs() {
+  local name=$1
+  local user; user=$(unix_user "$name")
+  local pref="/home/$user/.config/google-chrome/Default/Preferences"
+  [[ -f $pref ]] || { note "warning: $pref missing, cannot seed prefs"; return 1; }
+  [[ -f $PRIVACY_CONF ]] || write_privacy_conf
+  # shellcheck disable=SC1090
+  source "$PRIVACY_CONF"
+  runuser -u "$user" -- env \
+    TELEMETRY_METRICS="${TELEMETRY_METRICS:-off}" \
+    SPELLCHECK_SERVICE="${SPELLCHECK_SERVICE:-off}" \
+    SEARCH_SUGGEST="${SEARCH_SUGGEST:-off}" \
+    ALTERNATE_ERROR_PAGES="${ALTERNATE_ERROR_PAGES:-off}" \
+    TRANSLATE="${TRANSLATE:-off}" \
+    PASSWORD_LEAK_DETECTION="${PASSWORD_LEAK_DETECTION:-off}" \
+    NETWORK_PREDICTION="${NETWORK_PREDICTION:-off}" \
+    SAFE_BROWSING="${SAFE_BROWSING:-on}" \
+    PRIVACY_SANDBOX="${PRIVACY_SANDBOX:-off}" \
+    BLOCK_THIRD_PARTY_COOKIES="${BLOCK_THIRD_PARTY_COOKIES:-on}" \
+    BLOCK_NOTIFICATIONS="${BLOCK_NOTIFICATIONS:-on}" \
+    BLOCK_GEOLOCATION="${BLOCK_GEOLOCATION:-on}" \
+    BLOCK_CAMERA="${BLOCK_CAMERA:-on}" \
+    BLOCK_MIC="${BLOCK_MIC:-on}" \
+    BACKGROUND_MODE="${BACKGROUND_MODE:-off}" \
+    AUTOFILL="${AUTOFILL:-off}" \
+    python3 - "$pref" <<'PY'
+import json, sys, os
+path = sys.argv[1]
+with open(path) as f: d = json.load(f)
+
+def on(name): return os.environ.get(name, 'off').strip().lower() == 'on'
+def setd(dotted, value):
+    parts = dotted.split('.')
+    cur = d
+    for p in parts[:-1]:
+        cur = cur.setdefault(p, {})
+    cur[parts[-1]] = value
+
+# --- always seeded: first-run / theme / decoration state ---
+setd('browser.has_seen_welcome_page', True)
+setd('browser.default_browser_infobar_last_declined_time', '13400000000000000')
+setd('browser.custom_chrome_frame', True)    # Chrome draws its own min/max/close frame
+setd('profile.welcome_shown_on_first_run', True)
+setd('profile.exit_type', 'Normal')
+setd('extensions.ui.developer_mode', True)
+setd('extensions.theme.system_theme', 0)
+setd('signin.allowed', False)
+setd('feedback.allowed', False)
+
+# --- telemetry / phoning home ---
+tm = on('TELEMETRY_METRICS')
+setd('user_experience_metrics.reporting_enabled', tm)
+setd('metrics.reporting_enabled', tm)
+setd('spellcheck.use_spelling_service', on('SPELLCHECK_SERVICE'))
+setd('search.suggest_enabled', on('SEARCH_SUGGEST'))
+setd('alternate_error_pages.enabled', on('ALTERNATE_ERROR_PAGES'))
+setd('translate.enabled', on('TRANSLATE'))
+setd('profile.password_manager_leak_detection', on('PASSWORD_LEAK_DETECTION'))
+# NetworkPredictionOptions: 0=standard (prefetch on), 2=disabled
+setd('net.network_prediction_options', 0 if on('NETWORK_PREDICTION') else 2)
+sb = on('SAFE_BROWSING')
+setd('safebrowsing.enabled', sb)
+setd('safebrowsing.scout_reporting_enabled', False)  # extended reporting stays off
+
+# --- privacy sandbox ---
+ps = on('PRIVACY_SANDBOX')
+setd('privacy_sandbox.m1.topics_enabled', ps)
+setd('privacy_sandbox.m1.fledge_enabled', ps)
+setd('privacy_sandbox.m1.ad_measurement_enabled', ps)
+setd('privacy_sandbox.apis_enabled_v2', ps)
+# Suppress the consent popup regardless — values above are the decision.
+setd('privacy_sandbox.m1.row_notice_acknowledged', True)
+setd('privacy_sandbox.m1.eea_notice_acknowledged', True)
+setd('privacy_sandbox.consent_decision_made', True)
+
+# --- cookies ---
+# cookie_controls_mode: 0=allow all, 1=block 3p in incognito, 2=block 3p everywhere
+setd('profile.cookie_controls_mode', 2 if on('BLOCK_THIRD_PARTY_COOKIES') else 0)
+
+# --- permission defaults (1=allow, 2=block, 3=ask) ---
+BLOCK, ASK = 2, 3
+setd('profile.default_content_setting_values.notifications',       BLOCK if on('BLOCK_NOTIFICATIONS') else ASK)
+setd('profile.default_content_setting_values.geolocation',         BLOCK if on('BLOCK_GEOLOCATION')    else ASK)
+setd('profile.default_content_setting_values.media_stream_camera', BLOCK if on('BLOCK_CAMERA')         else ASK)
+setd('profile.default_content_setting_values.media_stream_mic',    BLOCK if on('BLOCK_MIC')            else ASK)
+
+# --- background lifecycle ---
+setd('background_mode.enabled', on('BACKGROUND_MODE'))
+
+# --- autofill / password manager ---
+af = on('AUTOFILL')
+setd('autofill.profile_enabled',       af)
+setd('autofill.credit_card_enabled',   af)
+setd('credentials_enable_service',     af)
+setd('credentials_enable_autosignin',  af)
+
+tmp = path + '.tmp'
+with open(tmp, 'w') as f: json.dump(d, f)
+os.chmod(tmp, 0o600)
+os.rename(tmp, path)
+PY
+}
+
+unix_user() { printf 'chrome-%s' "${1,,}"; }
+wm_class()  { printf 'ChromePersona%s' "$1"; }
+
+load_meta() {
+  [[ -f $META ]] || err "not installed — run: chrome-persona install"
+  # shellcheck disable=SC1090
+  source "$META"
+}
+
+persona_color() {
+  awk -F: -v n="$1" '$1==n{print $2; exit}' "$CONF" 2>/dev/null
+}
+
+persona_exists() {
+  [[ -n $(persona_color "$1") ]]
+}
+
+user_systemctl() {
+  local u=$1; shift
+  local uid; uid=$(id -u "$u")
+  runuser -u "$u" -- env \
+    XDG_RUNTIME_DIR="/run/user/$uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    systemctl --user "$@"
+}
+
+# -------- generators (write files the CLI owns) --------
+
+write_bwrap() {
+  local main_uid=$1
+  cat > "$BWRAP" <<EOF
+#!/usr/bin/env bash
+# Generated by chrome-persona install. Do not edit.
+set -euo pipefail
+MAIN_UID=$main_uid
+PERSONA_UID=\$(id -u)
+PERSONA_HOME=\$HOME
+PERSONA_NAME=\${USER#chrome-}
+MAIN_RUN=/run/user/\$MAIN_UID
+PERSONA_RUN=/run/user/\$PERSONA_UID
+mkdir -p "\$PERSONA_HOME/.config/google-chrome" "\$PERSONA_HOME/Downloads" "\$PERSONA_RUN"
+chmod 700 "\$PERSONA_RUN"
+NVIDIA_BINDS=()
+for dev in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+  [[ -e \$dev ]] && NVIDIA_BINDS+=(--dev-bind "\$dev" "\$dev")
+done
+
+# Per-persona overlay: expose only this persona's extension-install manifests at the
+# Linux Chrome external-extensions search path (/opt/google/chrome/extensions/).
+EXT_OVERLAY=()
+PERSONA_EXT_DIR=/etc/chrome-personas/personas/\$PERSONA_NAME/extensions
+if [[ -d \$PERSONA_EXT_DIR ]]; then
+  EXT_OVERLAY=(--ro-bind "\$PERSONA_EXT_DIR" /opt/google/chrome/extensions)
+fi
+
+exec bwrap \\
+  --ro-bind /usr /usr --ro-bind /etc /etc --ro-bind /opt /opt \\
+  "\${EXT_OVERLAY[@]}" \\
+  --symlink usr/bin /bin --symlink usr/sbin /sbin \\
+  --symlink usr/lib /lib --symlink usr/lib64 /lib64 \\
+  --proc /proc --dev /dev --dev-bind /dev/dri /dev/dri \\
+  "\${NVIDIA_BINDS[@]}" \\
+  --tmpfs /tmp --tmpfs /var/tmp \\
+  --perms 0700 --dir "\$PERSONA_RUN" \\
+  --bind     "\$MAIN_RUN/wayland-0"  "\$PERSONA_RUN/wayland-0" \\
+  --bind-try "\$MAIN_RUN/pipewire-0" "\$PERSONA_RUN/pipewire-0" \\
+  --bind-try "\$MAIN_RUN/pulse"      "\$PERSONA_RUN/pulse" \\
+  --bind-try "/run/user/\$PERSONA_UID/bus" "\$PERSONA_RUN/bus" \\
+  --bind "\$PERSONA_HOME" "\$PERSONA_HOME" \\
+  --setenv HOME "\$PERSONA_HOME" --setenv USER "\$USER" \\
+  --setenv XDG_RUNTIME_DIR "\$PERSONA_RUN" \\
+  --setenv WAYLAND_DISPLAY wayland-0 \\
+  --setenv XDG_SESSION_TYPE wayland \\
+  --setenv XDG_CURRENT_DESKTOP KDE \\
+  --setenv XDG_SESSION_DESKTOP KDE \\
+  --setenv DESKTOP_SESSION plasma \\
+  --setenv KDE_FULL_SESSION true \\
+  --setenv KDE_SESSION_VERSION 6 \\
+  --setenv XDG_SESSION_CLASS user \\
+  --setenv XDG_CONFIG_DIRS "/etc/xdg/kdedefaults:/etc/xdg:/usr/share/desktop-base/kf5-settings" \\
+  --setenv XDG_DATA_DIRS "/usr/local/share:/usr/share" \\
+  --setenv XDG_MENU_PREFIX plasma- \\
+  --setenv KDE_APPLICATIONS_AS_SCOPE 1 \\
+  --setenv QT_WAYLAND_RECONNECT 1 \\
+  --unsetenv DISPLAY \\
+  --unsetenv XAUTHORITY \\
+  --setenv GDK_BACKEND wayland \\
+  --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=\$PERSONA_RUN/bus" \\
+  --unshare-all --share-net --die-with-parent --new-session \\
+  /usr/bin/google-chrome-stable \\
+    --ozone-platform=wayland \\
+    --enable-features=UseOzonePlatform,WaylandWindowDecorations \\
+    --password-store=basic \\
+    --no-default-browser-check \\
+    "\$@"
+EOF
+  chmod 755 "$BWRAP"
+}
+
+write_grant() {
+  cat > "$GRANT" <<'EOF'
+#!/usr/bin/env bash
+# Generated by chrome-persona. Runs as main user via systemd user service.
+# Grants each persona unix user traverse+rw on the main user's Wayland/PipeWire sockets.
+set -euo pipefail
+RUNDIR=/run/user/$(id -u)
+CONF=/etc/chrome-personas/personas.conf
+[[ -f $CONF ]] || exit 0
+while IFS=: read -r name _color; do
+  [[ -z ${name:-} || ${name:0:1} == '#' ]] && continue
+  user="chrome-${name,,}"
+  id -u "$user" >/dev/null 2>&1 || continue
+  setfacl -m "u:$user:x"  "$RUNDIR"                              2>/dev/null || true
+  setfacl -m "u:$user:x"  "$RUNDIR/pulse"                        2>/dev/null || true
+  setfacl -m "u:$user:rw" "$RUNDIR/${WAYLAND_DISPLAY:-wayland-0}" 2>/dev/null || true
+  setfacl -m "u:$user:rw" "$RUNDIR/pipewire-0"                   2>/dev/null || true
+  setfacl -m "u:$user:rw" "$RUNDIR/pulse/native"                 2>/dev/null || true
+done < "$CONF"
+EOF
+  chmod 755 "$GRANT"
+}
+
+write_user_service() {
+  local main_user=$1
+  local main_home; main_home=$(getent passwd "$main_user" | cut -d: -f6)
+  local sdir="$main_home/.config/systemd/user"
+  mkdir -p "$sdir"
+  cat > "$sdir/chrome-persona-grant.service" <<EOF
+[Unit]
+Description=Grant chrome-persona users access to Wayland/PipeWire sockets
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=$GRANT
+RemainAfterExit=yes
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+  chown -R "$main_user:$(id -gn "$main_user")" "$main_home/.config/systemd"
+  user_systemctl "$main_user" daemon-reload        2>/dev/null || true
+  user_systemctl "$main_user" enable --now chrome-persona-grant.service 2>/dev/null || true
+}
+
+write_sudoers() {
+  load_meta
+  local tmp; tmp=$(mktemp)
+  {
+    echo "# Generated by chrome-persona. Do not edit by hand."
+    local pname _pcolor
+    while IFS=: read -r pname _pcolor; do
+      [[ -z ${pname:-} || ${pname:0:1} == '#' ]] && continue
+      printf '%s ALL=(%s) NOPASSWD: %s\n' "$MAIN_USER" "$(unix_user "$pname")" "$BWRAP"
+    done < "$CONF"
+  } > "$tmp"
+  visudo -cf "$tmp" >/dev/null || { rm -f "$tmp"; err "generated sudoers failed visudo check"; }
+  install -m 0440 -o root -g root "$tmp" "$SUDOERS"
+  rm -f "$tmp"
+}
+
+write_persona_icons() {
+  # Generate a solid-color silhouette of the Chrome logo for each palette color.
+  # Stored at $ICONS_DIR/<color>.png and referenced by desktop entries via absolute
+  # path. Idempotent — skips existing files unless --force is passed.
+  local force=${1:-}
+  mkdir -p "$ICONS_DIR"
+  local src=""
+  for candidate in \
+      /opt/google/chrome/product_logo_256.png \
+      /opt/google/chrome/product_logo_128.png \
+      /usr/share/icons/hicolor/256x256/apps/google-chrome.png \
+      /usr/share/icons/hicolor/128x128/apps/google-chrome.png; do
+    [[ -f $candidate ]] && { src=$candidate; break; }
+  done
+  [[ -n $src ]] || { note "warning: no Chrome icon source found; persona icons not generated"; return 1; }
+  command -v convert >/dev/null || { note "warning: ImageMagick 'convert' missing; persona icons not generated"; return 1; }
+  local name hex out
+  for name in "${!PALETTE[@]}"; do
+    hex=${PALETTE[$name]}
+    out=$ICONS_DIR/$name.png
+    [[ $force != --force && -f $out ]] && continue
+    # Desaturate-then-tint: preserves Chrome's ring/center-dot structure while
+    # washing the whole icon with the persona hue. Recognizably "Chrome" at a
+    # glance but unmistakably color-tagged.
+    convert "$src" -colorspace Gray -fill "$hex" -tint 150 "$out" 2>/dev/null
+    chmod 644 "$out" 2>/dev/null || true
+  done
+}
+
+write_decoration_layout() {
+  # Chrome's Wayland CSD frame reads the button layout from GSettings
+  # (org.gnome.desktop.wm.preferences/button-layout), NOT from gtk-3.0/settings.ini.
+  # KDE Plasma writes this for the logged-in user; persona unix users have an empty
+  # dconf DB, so Chrome renders only the close button. Seed the dconf value now.
+  # (gtk-3.0/settings.ini is also written as belt-and-suspenders for GTK-native apps.)
+  local name=$1
+  local user; user=$(unix_user "$name")
+  local home; home=$(getent passwd "$user" | cut -d: -f6)
+  local uid; uid=$(id -u "$user")
+
+  # settings.ini for GTK apps
+  for dir in "$home/.config/gtk-3.0" "$home/.config/gtk-4.0"; do
+    runuser -u "$user" -- mkdir -p "$dir"
+    runuser -u "$user" -- tee "$dir/settings.ini" >/dev/null <<'INI'
+[Settings]
+gtk-decoration-layout=icon:minimize,maximize,close
+INI
+  done
+
+  # GSettings/dconf — this is what Chrome actually reads on Wayland CSD. The persona's
+  # linger-started user@$uid.service provides a dbus session at /run/user/$uid/bus.
+  # color-scheme is what Chrome's Linux ozone backend reads to decide light vs dark UI
+  # when no desktop-portal is present (persona users never run a KDE session).
+  runuser -u "$user" -- env \
+    XDG_RUNTIME_DIR="/run/user/$uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    sh -c '
+      gsettings set org.gnome.desktop.wm.preferences button-layout "icon:minimize,maximize,close"
+      gsettings set org.gnome.desktop.interface color-scheme "prefer-dark"
+    ' 2>/dev/null \
+    || note "gsettings write failed for $user — relaunch the persona Chrome to retry"
+}
+
+grant_downloads_access() {
+  # Give $MAIN_USER rw on the persona's ~/Downloads (plus default ACL so new files
+  # inherit) and traverse-only (x) on the persona's $HOME. Lets the main user access
+  # downloaded files without sudo. Sibling subdirs of $HOME stay mode-700 and the
+  # `x` alone doesn't let the main user read them.
+  local name=$1
+  local user; user=$(unix_user "$name")
+  local home; home=$(getent passwd "$user" | cut -d: -f6)
+  [[ -n $home && -d $home ]] || { note "grant_downloads_access: no home for $user"; return 0; }
+
+  # Create Downloads as the persona user. chrome-bwrap also mkdirs it at launch;
+  # this ensures it exists before we ACL it so the default ACL takes effect on
+  # files Chrome creates on first launch.
+  runuser -u "$user" -- mkdir -p "$home/Downloads"
+
+  setfacl -m u:"$MAIN_USER":x "$home" \
+    || { note "setfacl failed on $home — downloads may not be reachable from $MAIN_USER"; return 0; }
+  setfacl -m u:"$MAIN_USER":rwX "$home/Downloads" || true
+  setfacl -d -m u:"$MAIN_USER":rwX "$home/Downloads" || true
+}
+
+write_title_prefix_ext() {
+  # Per-persona unpacked content-script extension that prepends "[<Name>] " to every
+  # page title. Chrome derives the window title from the active tab's document.title,
+  # so rewriting it covers both tab and window decoration. Dev mode is already seeded
+  # in Preferences, so Chrome loads this without the "Disable dev-mode extensions" nag.
+  local name=$1
+  local name_lc=${name,,}
+  local dir=/etc/chrome-personas/personas/$name_lc/title-prefix
+  mkdir -p "$dir"
+  cat > "$dir/manifest.json" <<EOF
+{
+  "manifest_version": 3,
+  "name": "Chrome Persona Title Prefix — $name",
+  "version": "1.0",
+  "content_scripts": [{
+    "matches": ["<all_urls>"],
+    "js": ["prefix.js"],
+    "run_at": "document_start",
+    "all_frames": false
+  }]
+}
+EOF
+  cat > "$dir/prefix.js" <<EOF
+(() => {
+  const PREFIX = '[$name] ';
+  const ensure = () => {
+    if (document.title && !document.title.startsWith(PREFIX)) {
+      document.title = PREFIX + document.title;
+    }
+  };
+  ensure();
+  const target = document.querySelector('title') || document.head || document.documentElement;
+  if (target) new MutationObserver(ensure).observe(target, { childList: true, subtree: true, characterData: true });
+})();
+EOF
+  chmod -R a+rX "$dir"
+}
+
+seed_external_extension() {
+  # Write the persona's chosen theme as a Chrome external-extension manifest. On Linux
+  # Chrome only reads external-extension JSONs from /opt/google/chrome/extensions/, and
+  # that path is shared system-wide. To keep each persona seeing only its own theme we
+  # stage per-persona dirs here and have chrome-bwrap overlay the right one onto
+  # /opt/google/chrome/extensions/ inside the sandbox (write_bwrap handles the bind).
+  local name=$1 color=$2
+  local id=${THEME_IDS[$color]:-}
+  [[ -z $id ]] && { note "no Web Store theme ID for color '$color'"; return 1; }
+  local name_lc=${name,,}
+  local dir=/etc/chrome-personas/personas/$name_lc/extensions
+  mkdir -p "$dir"
+  cat > "$dir/$id.json" <<EOF
+{"external_update_url": "https://clients2.google.com/service/update2/crx"}
+EOF
+  chmod -R a+rX /etc/chrome-personas/personas
+}
+
+write_desktop_entry() {
+  local name=$1 color=$2
+  local main_home; main_home=$(getent passwd "$MAIN_USER" | cut -d: -f6)
+  local dir="$main_home/.local/share/applications"
+  mkdir -p "$dir"
+  local f="$dir/chrome-$name.desktop"
+  local icon="$ICONS_DIR/$color.png"
+  [[ -f $icon ]] || icon=google-chrome
+  cat > "$f" <<EOF
+[Desktop Entry]
+Name=Chrome — $name
+Comment=Isolated Chrome persona ($color)
+Exec=$CLI_SELF launch $name %U
+Icon=$icon
+Type=Application
+Categories=Network;WebBrowser;
+StartupWMClass=$(wm_class "$name")
+EOF
+  chown "$MAIN_USER:$(id -gn "$MAIN_USER")" "$f"
+}
+
+# -------- commands --------
+
+cmd_install() {
+  check_desktop_env
+  require_root
+  local main_user=${SUDO_USER:-$USER}
+  [[ $main_user == root ]] && err "run 'chrome-persona install' as your regular user (not root)"
+  local main_uid; main_uid=$(id -u "$main_user")
+
+  for bin in bwrap setfacl visudo runuser useradd loginctl google-chrome-stable; do
+    command -v "$bin" >/dev/null || note "warning: '$bin' not found in PATH — install before launching"
+  done
+
+  # Install self first so re-execs find $CLI_SELF (skip if we're already running from there).
+  local src; src=$(realpath "$0")
+  [[ $src == "$CLI_SELF" ]] || install -m 755 "$src" "$CLI_SELF"
+
+  mkdir -p "$CONF_DIR"
+  cat > "$META" <<EOF
+MAIN_USER=$main_user
+MAIN_UID=$main_uid
+EOF
+  chmod 644 "$META"
+  [[ -f $CONF ]] || { : > "$CONF"; chmod 644 "$CONF"; }
+
+  load_meta
+  # Ensure the overlay target exists so bwrap can bind onto it inside the sandbox.
+  install -d -m 755 -o root -g root /opt/google/chrome/extensions
+  write_privacy_conf
+  write_persona_icons
+  write_bwrap "$main_uid"
+  write_grant
+  write_sudoers
+
+  # Backfill bootstrap markers + Downloads ACLs for existing personas so
+  # install-in-place over an older version picks up both. Single pass over
+  # personas.conf to avoid re-reading it.
+  local pname _pcolor puser
+  while IFS=: read -r pname _pcolor; do
+    [[ -z ${pname:-} || ${pname:0:1} == '#' ]] && continue
+    puser=$(unix_user "$pname")
+    if [[ -f /home/$puser/.config/google-chrome/Default/Preferences ]]; then
+      install -d -m 755 "/etc/chrome-personas/personas/${pname,,}"
+      touch "/etc/chrome-personas/personas/${pname,,}/.bootstrapped"
+    fi
+    grant_downloads_access "$pname"
+  done < "$CONF"
+
+  if persona_exists Untrusted; then
+    note "'Untrusted' already exists — leaving alone"
+  else
+    _add Untrusted red
+  fi
+
+  # Start grant service after CONF has entries so the first run sees them.
+  write_user_service "$main_user"
+
+  note "install complete. Try: chrome-persona list"
+}
+
+cmd_add() {
+  [[ $# -ge 2 ]] || err "usage: chrome-persona add <Name> <color>"
+  require_root
+  load_meta
+  _add "$1" "$2"
+}
+
+_add() {
+  local name=$1 color
+  color=$(resolve_color "$2")
+  [[ $name =~ ^[A-Za-z][A-Za-z0-9]*$ ]] || err "name must be alphanumeric, starting with a letter"
+  persona_exists "$name" && err "persona '$name' already exists"
+
+  local user; user=$(unix_user "$name")
+  id -u "$user" >/dev/null 2>&1 || useradd -m -s /bin/bash "$user"
+  # GPU/DRM access: video owns /dev/dri/card*, render owns /dev/dri/renderD*.
+  usermod -aG video,render "$user" 2>/dev/null || true
+  loginctl enable-linger "$user" >/dev/null
+
+  printf '%s:%s\n' "$name" "$color" >> "$CONF"
+
+  write_sudoers
+  write_desktop_entry "$name" "$color"
+  write_decoration_layout "$name"
+  write_title_prefix_ext "$name"
+  seed_external_extension "$name" "$color"
+  grant_downloads_access "$name"
+
+  # Grant socket ACLs immediately. Don't mask failures — if this errors the user needs to know.
+  if ! runuser -u "$MAIN_USER" -- env \
+       XDG_RUNTIME_DIR="/run/user/$MAIN_UID" \
+       WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+       "$GRANT"; then
+    note "warning: grant script failed; you may need to run it manually as '$MAIN_USER'"
+  fi
+
+  note "added '$name' ($color, ${PALETTE[$color]}) as unix user '$user'"
+}
+
+cmd_remove() {
+  [[ $# -ge 1 ]] || err "usage: chrome-persona remove <Name>"
+  require_root
+  load_meta
+  local name=$1
+  persona_exists "$name" || err "no such persona '$name'"
+
+  local user; user=$(unix_user "$name")
+  note "stopping processes owned by $user…"
+  pkill -u "$user" -TERM 2>/dev/null || true
+  sleep 1
+  pkill -u "$user" -KILL 2>/dev/null || true
+
+  local wipe=N
+  if [[ -t 0 ]] || [[ -r /dev/tty ]]; then
+    read -r -p "Delete $user's home directory (wipes Chrome profile)? [y/N] " wipe </dev/tty || wipe=N
+  fi
+
+  loginctl disable-linger "$user" 2>/dev/null || true
+  if [[ ${wipe,,} == y* ]]; then
+    userdel -r "$user" 2>/dev/null || true
+  else
+    userdel "$user" 2>/dev/null || true
+    note "kept /home/$user (remove manually to reclaim disk)"
+  fi
+
+  local tmp; tmp=$(mktemp)
+  awk -F: -v n="$name" '$1!=n' "$CONF" > "$tmp"
+  install -m 0644 -o root -g root "$tmp" "$CONF"
+  rm -f "$tmp"
+
+  write_sudoers
+  local main_home; main_home=$(getent passwd "$MAIN_USER" | cut -d: -f6)
+  rm -f "$main_home/.local/share/applications/chrome-$name.desktop"
+
+  note "removed '$name'"
+}
+
+cmd_list() {
+  if [[ ! -f $META ]]; then
+    echo "(not installed — run: chrome-persona install)"
+    return
+  fi
+  load_meta
+  printf '%-18s %-8s %-9s %-8s %s\n' NAME COLOR HEX RUNNING PIDS
+  local any=0 pname pcolor
+  while IFS=: read -r pname pcolor; do
+    [[ -z ${pname:-} || ${pname:0:1} == '#' ]] && continue
+    any=1
+    local user; user=$(unix_user "$pname")
+    local pids running=no
+    pids=$(pgrep -u "$user" -d ',' -- chrome 2>/dev/null || true)
+    [[ -n $pids ]] && running=yes
+    printf '%-18s %-8s %-9s %-8s %s\n' "$pname" "$pcolor" "${PALETTE[$pcolor]:-?}" "$running" "${pids:--}"
+  done < "$CONF"
+  (( any )) || echo "(no personas — run: chrome-persona add <Name> <color>)"
+}
+
+cmd_launch() {
+  [[ $# -ge 1 ]] || err "usage: chrome-persona launch <Name> [url…]"
+  check_desktop_env
+  [[ -f $META ]] || err "not installed — run: chrome-persona install"
+  load_meta
+  local name=$1; shift
+  persona_exists "$name" || err "no such persona '$name'"
+  local user; user=$(unix_user "$name")
+  local color; color=$(persona_color "$name")
+  # Marker lives under $CONF_DIR (world-readable) so this check works as the main user.
+  # Testing the persona's own $HOME/Default/Preferences would EACCES — persona homes are
+  # restrictive-mode and the main user can't traverse them, making the bootstrap path
+  # fire on every launch.
+  local marker="/etc/chrome-personas/personas/${name,,}/.bootstrapped"
+
+  # First-launch bootstrap: warmup, suppress first-run prefs, register Web Store theme.
+  if [[ ! -f $marker ]]; then
+    note "first launch for '$name' — bootstrapping profile (one-time, ~3s)"
+    if [[ $EUID -ne 0 ]]; then
+      sudo -E "$CLI_SELF" _bootstrap "$name" || err "bootstrap failed for $name"
+    else
+      _bootstrap "$name"
+    fi
+  fi
+
+  local prefix_ext=/etc/chrome-personas/personas/${name,,}/title-prefix
+  local extra=()
+  [[ -d $prefix_ext ]] && extra+=(--load-extension="$prefix_ext")
+  # -Hu (not -iu): sets HOME to the persona's home so chrome-bwrap's `PERSONA_HOME=$HOME`
+  # resolves correctly, but skips the login-shell wrapping. With `-i`, sudo runs
+  # <target-shell> -c "<cmd> <args>", which doesn't match the `NOPASSWD: chrome-bwrap`
+  # Cmnd spec in /etc/sudoers.d/chrome-personas and forces a password prompt.
+  exec sudo -Hu "$user" "$BWRAP" \
+      --class="$(wm_class "$name")" \
+      --no-first-run \
+      "${extra[@]}" \
+      "$@"
+}
+
+_bootstrap() {
+  local name=$1
+  load_meta
+  local user; user=$(unix_user "$name")
+  local color; color=$(persona_color "$name")
+  warmup_profile "$user" || { note "warmup did not create Preferences; theme will install on next launch"; }
+  [[ -f /home/$user/.config/google-chrome/Default/Preferences ]] && seed_prefs "$name" || true
+  seed_external_extension "$name" "$color"
+  write_title_prefix_ext "$name"
+  # Mark bootstrapped only if Preferences actually materialized — otherwise let the
+  # next launch retry. The marker is what cmd_launch (running as the main user) reads.
+  if [[ -f /home/$user/.config/google-chrome/Default/Preferences ]]; then
+    install -d -m 755 "/etc/chrome-personas/personas/${name,,}"
+    touch "/etc/chrome-personas/personas/${name,,}/.bootstrapped"
+  fi
+}
+
+cmd_reseed() {
+  [[ $# -ge 1 ]] || err "usage: chrome-persona reseed <Name>|--all"
+  require_root
+  load_meta
+  local targets=()
+  if [[ $1 == --all ]]; then
+    local pname _pcolor
+    while IFS=: read -r pname _pcolor; do
+      [[ -z ${pname:-} || ${pname:0:1} == '#' ]] && continue
+      targets+=("$pname")
+    done < "$CONF"
+  else
+    persona_exists "$1" || err "no such persona '$1'"
+    targets=("$1")
+  fi
+  for n in "${targets[@]}"; do
+    local user; user=$(unix_user "$n")
+    if pgrep -u "$user" -x chrome >/dev/null 2>&1 || pgrep -u "$user" chrome >/dev/null 2>&1; then
+      note "skipping '$n' — chrome is running for $user; close it first"
+      continue
+    fi
+    if [[ -f /home/$user/.config/google-chrome/Default/Preferences ]]; then
+      seed_prefs "$n" && note "reseeded '$n' from $PRIVACY_CONF"
+    else
+      note "skipping '$n' — no Preferences yet (launch once first)"
+    fi
+    write_decoration_layout "$n"
+    write_title_prefix_ext "$n"
+  done
+}
+
+cmd_colors() {
+  for c in "${!PALETTE[@]}"; do
+    printf '  %-8s %s\n' "$c" "${PALETTE[$c]}"
+  done | sort
+}
+
+cmd_version() { echo "chrome-persona $VERSION"; }
+
+cmd_help() {
+  cat <<EOF
+chrome-persona $VERSION — isolated Google Chrome personas on KDE Plasma Wayland
+
+USAGE
+  chrome-persona <command> [args...]
+
+COMMANDS
+  install                 First-time setup: create config dir, write sandbox +
+                          sudoers + systemd-user service, generate palette
+                          icons, seed default 'Untrusted' persona (red).
+  add <Name> <color>      Create a persona with one of the palette colors
+                          (see 'chrome-persona colors').
+  remove <Name>           Delete a persona; prompts before wiping its home.
+  list                    Show personas with color, hex, and run state.
+  launch <Name> [url…]    Open Chrome as that persona.
+  reseed <Name>|--all     Re-apply privacy.conf settings and regenerate the
+                          title-prefix extension. Close the target's Chrome
+                          first or changes will be clobbered on exit.
+  colors                  List available palette colors.
+  version                 Print version.
+  help                    This message.
+
+CONFIG
+  /etc/chrome-personas/privacy.conf   on/off toggles for telemetry, ads,
+                                      permissions, cookies, autofill.
+                                      Edit, then 'reseed' to apply.
+  /etc/chrome-personas/personas.conf  authoritative list of personas
+                                      (Name:color, one per line).
+
+NOTES
+  - Persona names must be alphanumeric and start with a letter. The Linux
+    user is 'chrome-<name-lowercased>'.
+  - Themes are signed Chrome Web Store themes, installed per-persona via a
+    sandbox-local overlay of /opt/google/chrome/extensions — the main user's
+    Chrome is never touched.
+  - First launch takes a few extra seconds to download the theme CRX.
+
+See README.md for architecture, security model, and troubleshooting.
+EOF
+}
+
+main() {
+  ORIG_ARGS=("$@")
+  local cmd=${1:-help}; shift || true
+  case $cmd in
+    install)        cmd_install        ;;
+    add)            cmd_add "$@"       ;;
+    rm|remove|del)  cmd_remove "$@"    ;;
+    ls|list|status) cmd_list           ;;
+    launch|run)     cmd_launch "$@"    ;;
+    reseed)         cmd_reseed "$@"    ;;
+    _bootstrap)     _bootstrap "$@"    ;;  # internal: sudo re-exec target
+    colors)         cmd_colors         ;;
+    version|-V|--version) cmd_version  ;;
+    help|-h|--help) cmd_help           ;;
+    *) err "unknown command '$cmd' (try: chrome-persona help)" ;;
+  esac
+}
+
+main "$@"
