@@ -196,4 +196,4 @@ README.md         # this file
 
 ## License
 
-TBD — pick something (MIT suggested) before publishing.
+MIT
